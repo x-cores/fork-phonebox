@@ -94,6 +94,8 @@ builder.Services.AddSingleton<PlexControl>();
 builder.Services.AddSingleton<ControlDeck>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ControlDeck>());
 builder.Services.AddSingleton<PushStore>();
+// DSH web gateway bridge: polls dsh-context and feeds the dsh.* pushed values.
+builder.Services.AddHostedService<DshMonitor>();
 builder.Services.AddSingleton<StockService>();
 // Phone bridge (macOS only): clipboard sharing with the paired phone. Every switch is off until Settings turns it on.
 builder.Services.AddSingleton<BridgeStream>();
