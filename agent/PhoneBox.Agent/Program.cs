@@ -94,8 +94,9 @@ builder.Services.AddSingleton<PlexControl>();
 builder.Services.AddSingleton<ControlDeck>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ControlDeck>());
 builder.Services.AddSingleton<PushStore>();
-// DSH web gateway bridge: polls dsh-context and feeds the dsh.* pushed values.
-builder.Services.AddHostedService<DshMonitor>();
+// DSH web gateway bridge: polls dsh-context, feeds the dsh.* pushed values and forwards dictated text.
+builder.Services.AddSingleton<DshMonitor>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DshMonitor>());
 builder.Services.AddSingleton<StockService>();
 // Phone bridge (macOS only): clipboard sharing with the paired phone. Every switch is off until Settings turns it on.
 builder.Services.AddSingleton<BridgeStream>();
@@ -776,6 +777,16 @@ app.MapPost("/api/dictate", async (string? widget, string? text, HttpRequest req
 {
     var (status, error) = await dictation.TypeAsync(req.Headers["X-PhoneBox-Device"].ToString(), widget, text, ct);
     return error is null ? Results.Ok(new { ok = true }) : Results.Json(new { error }, statusCode: status);
+});
+
+// DSH voice (widget): forward dictated text into the current DSH chat session. The panel's
+// transport sends no request bodies, so the text travels as a query parameter like /api/dictate.
+app.MapPost("/api/dsh/send", async (string? text, HttpRequest req, DshMonitor dsh, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(text)) return Results.Json(new { error = "empty" }, statusCode: 400);
+    if (text.Length > 2000) return Results.Json(new { error = "too long" }, statusCode: 400);
+    var error = await dsh.Send(text, ct);
+    return error is null ? Results.Ok(new { ok = true }) : Results.Json(new { error }, statusCode: 502);
 });
 
 // App console (widget): the focused app's profile (labels only) and its keys, by profile id and slot.

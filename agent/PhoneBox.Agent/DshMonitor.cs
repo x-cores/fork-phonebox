@@ -20,6 +20,8 @@ public sealed class DshConfig
     public int PollSec { get; set; } = 30;
     /// <summary>Overview window: today | 7d | 30d.</summary>
     public string Range { get; set; } = "7d";
+    /// <summary>Shared secret the dsh-phonebox-bridge plugin route expects (x-phonebox-token); empty = none set there.</summary>
+    public string SendToken { get; set; } = "";
 }
 
 /// <summary>
@@ -54,6 +56,46 @@ public sealed class DshMonitor : BackgroundService
     private readonly string _cookiePath = Path.Combine(AppPaths.ConfigDir, "dsh-cookies.json");
     private bool _cookiesLoaded;
     private bool _cookiesSaved;
+    private string? _lastSessionId;
+
+    /// <summary>
+    /// Submit dictated text to the current DSH chat session through the gateway plugin route
+    /// (/api/phonebox-send). Returns null on success, or an error message.
+    /// </summary>
+    public async Task<string?> Send(string text, CancellationToken ct = default)
+    {
+        var c = _cfg.Get().Dsh;
+        if (!c.Enabled) return "dsh disabled";
+        text = text.Trim();
+        if (text.Length == 0) return "empty";
+        if (text.Length > 2000) return "too long";
+        var url = Trim(c.Url);
+        LoadCookies(c);
+        try
+        {
+            return await TrySend(c, url, text, ct);
+        }
+        catch (HttpRequestException ex) when (ex.Message == "dsh unauthorized")
+        {
+            if (await Authorize(c, ct))
+                return await TrySend(c, url, text, ct);
+            return "unauthorized";
+        }
+    }
+
+    private async Task<string?> TrySend(DshConfig c, string url, string text, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{url}/api/phonebox-send");
+        req.Content = new StringContent(JsonSerializer.Serialize(new { sessionId = _lastSessionId ?? "", text }, WebJson), Encoding.UTF8, "application/json");
+        if (c.SendToken.Length > 0) req.Headers.Add("x-phonebox-token", c.SendToken);
+        using var resp = await _http.SendAsync(req, ct);
+        if (resp.IsSuccessStatusCode) return null;
+        if (resp.StatusCode == HttpStatusCode.Unauthorized) throw new HttpRequestException("dsh unauthorized");
+        var body = await resp.Content.ReadAsStringAsync(ct);
+        return $"HTTP {(int)resp.StatusCode} {Trunc2(body, 120)}";
+    }
+
+    private static string Trunc2(string s, int max) => s.Length <= max ? s : s[..max] + "…";
 
     /// <summary>Restore the dsh-auth cookies of the configured URL from dsh-cookies.json.</summary>
     private void LoadCookies(DshConfig c)
@@ -230,7 +272,11 @@ public sealed class DshMonitor : BackgroundService
         {
             var list = pitems.EnumerateArray().Take(6).ToList();
             if (list.Count > 0)
+            {
                 sessionTitle = list[0].TryGetProperty("title", out var tt) ? tt.GetString() : null;
+                if (list[0].TryGetProperty("id", out var sid) && sid.ValueKind == JsonValueKind.String)
+                    _lastSessionId = sid.GetString();
+            }
             Set("dsh.sessions", new
             {
                 title = "最近的对话",
