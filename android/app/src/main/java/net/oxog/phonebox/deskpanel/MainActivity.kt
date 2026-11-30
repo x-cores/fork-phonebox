@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.BroadcastReceiver
 import android.app.KeyguardManager
+import android.Manifest
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
@@ -43,6 +44,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebViewClient
 import androidx.webkit.WebViewAssetLoader
@@ -64,6 +66,8 @@ import java.util.Locale
 class MainActivity : Activity(), SensorEventListener {
 
     private lateinit var web: WebView
+    /** A WebView microphone permission request waiting for the app's own RECORD_AUDIO grant. */
+    private var pendingWebViewMic: PermissionRequest? = null
     /** False when Android could not start its WebView (#385): the activity then only shows why. */
     private val hasWeb get() = ::web.isInitialized
     private val panelLanguageTag = Regex("auto|[a-z]{2}(-[A-Za-z]{2,4})?")
@@ -80,6 +84,7 @@ class MainActivity : Activity(), SensorEventListener {
     // Set first in onDestroy: dictation and stream callbacks already queued on the UI thread then skip the destroyed WebView.
     private var destroyed = false
     private val dictation by lazy { Dictation(this) { script -> if (!destroyed) web.evaluateJavascript(script, null) } }
+    private val voiceRecorder by lazy { VoiceRecorder() }
     private lateinit var link: AgentLink
     private lateinit var stream: AgentStream
     @Volatile private var resumed = false
@@ -469,6 +474,19 @@ class MainActivity : Activity(), SensorEventListener {
                     Log.e("PhoneBoxWeb", "${message.sourceId()}:${message.lineNumber()} ${message.message()}")
                 return true
             }
+
+            /** The panel's voice widget records in the WebView: hand the microphone to the page
+             *  once the app itself holds RECORD_AUDIO (asking for it first on Android 6+). */
+            override fun onPermissionRequest(request: PermissionRequest) {
+                val audio = request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                if (!audio) { request.deny(); return }
+                if (Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    runOnUiThread { try { request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) } catch (_: Exception) {} }
+                } else {
+                    pendingWebViewMic = request
+                    requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), WEBVIEW_MIC_REQUEST)
+                }
+            }
         }
         web.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
@@ -788,6 +806,17 @@ class MainActivity : Activity(), SensorEventListener {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == Dictation.PERMISSION_REQUEST)
             dictation.onPermission(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+        if (requestCode == WEBVIEW_MIC_REQUEST) {
+            val pending = pendingWebViewMic
+            pendingWebViewMic = null
+            val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+            runOnUiThread {
+                try {
+                    if (granted) pending?.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                    else pending?.deny()
+                } catch (_: Exception) {}
+            }
+        }
     }
 
     private fun pushPhoneMedia(json: String) {
@@ -934,6 +963,51 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     inner class Bridge {
+        /** The voice widget's native capture: starts a 16 kHz mono recording, at most 30 s. */
+        @JavascriptInterface
+        fun recordStart(key: String): Boolean {
+            if (!ok(key)) return false
+            if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), WEBVIEW_MIC_REQUEST)
+                return false
+            }
+            return voiceRecorder.start()
+        }
+
+        /**
+         * Stops the recording and transcribes it on the computer: the WAV is POSTed to the agent's
+         * /api/dsh/stt (which forwards to the gateway's local speech-to-text) and the panel hears the
+         * result through window.onDshVoice("text"|"error", value). The WebView's panel transport
+         * carries no request bodies, so this round trip runs natively.
+         */
+        @JavascriptInterface
+        fun recordStop(key: String): Boolean {
+            if (!ok(key)) return false
+            Thread {
+                val wav = voiceRecorder.stop()
+                if (wav.isEmpty()) return@Thread voiceResult("error", "说话时间太短")
+                val json = JSONObject().put("audioBase64", wav).toString().toByteArray(Charsets.UTF_8)
+                try {
+                    val r = link.request("POST", "/api/dsh/stt", json, "application/json", 90_000)
+                    val body = try { r.body.readBytes().toString(Charsets.UTF_8) } catch (_: Exception) { "" }
+                    Log.i("PhoneBoxVoice", "stt: HTTP ${r.code}, ${body.take(200)}")
+                    if (r.code !in 200..299) {
+                        val error = try { JSONObject(body).optString("error") } catch (_: Exception) { "" }
+                        return@Thread voiceResult("error", if (error.isNotBlank()) error else "HTTP ${r.code}")
+                    }
+                    val text = try { JSONObject(body).optString("text", "") } catch (_: Exception) { "" }
+                    voiceResult("text", text)
+                } catch (e: Exception) {
+                    voiceResult("error", e.message ?: "识别失败")
+                }
+            }.start()
+            return true
+        }
+
+        private fun voiceResult(kind: String, value: String) {
+            val script = "window.onDshVoice && window.onDshVoice(${JSONObject.quote(kind)}, ${JSONObject.quote(value)})"
+            if (!destroyed) runOnUiThread { if (hasWeb) web.evaluateJavascript(script, null) }
+        }
         private fun ok(key: String) = key == bridgeKey
 
         /** The phone's-music calls do nothing while its switch is off, keyed or not. */
@@ -1213,6 +1287,7 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     companion object {
+        private const val WEBVIEW_MIC_REQUEST = 4242
         private const val ASSET_HOST = "appassets.androidplatform.net"
         private const val PANEL_ORIGIN = "http://$ASSET_HOST"
         private const val STORAGE_MOVED = "storage-moved-to-http"

@@ -789,6 +789,42 @@ app.MapPost("/api/dsh/send", async (string? text, HttpRequest req, DshMonitor ds
     return error is null ? Results.Ok(new { ok = true }) : Results.Json(new { error }, statusCode: 502);
 });
 
+// DSH voice (widget): transcribe a WAV recording on the gateway's local speech-to-text providers.
+// The panel uploads the audio as a base64 JSON body (its fetch can carry one; only the shortcut
+// runs kept the no-body query style).
+app.MapPost("/api/dsh/stt", async (HttpRequest req, DshMonitor dsh, CancellationToken ct) =>
+{
+    try
+    {
+        byte[] body;
+        using (var ms = new MemoryStream())
+        {
+            await req.Body.CopyToAsync(ms, ct);
+            body = ms.ToArray();
+        }
+        const int Limit = 20 * 1024 * 1024;
+        if (body.Length > Limit) return Results.Json(new { error = "too big" }, statusCode: 413);
+        byte[] audio;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var b64 = doc.RootElement.TryGetProperty("audioBase64", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+            if (string.IsNullOrEmpty(b64)) return Results.Json(new { error = "no-audio" }, statusCode: 400);
+            audio = Convert.FromBase64String(b64);
+        }
+        catch (Exception)
+        {
+            return Results.Json(new { error = "bad-request" }, statusCode: 400);
+        }
+        var (text, error) = await dsh.Transcribe(audio, ct);
+        return error is null ? Results.Ok(new { ok = true, text }) : Results.Json(new { error }, statusCode: 502);
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: 500);
+    }
+});
+
 // App console (widget): the focused app's profile (labels only) and its keys, by profile id and slot.
 app.MapGet("/api/console", (string? widget, HttpRequest req, AppConsole console) =>
 {

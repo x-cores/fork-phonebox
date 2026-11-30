@@ -83,6 +83,40 @@ public sealed class DshMonitor : BackgroundService
         }
     }
 
+    /// <summary>Transcribe WAV audio on the gateway's local speech-to-text providers. Returns (text, error).</summary>
+    public async Task<(string? Text, string? Error)> Transcribe(byte[] audio, CancellationToken ct = default)
+    {
+        var c = _cfg.Get().Dsh;
+        if (!c.Enabled) return (null, "dsh disabled");
+        if (audio.Length < 44) return (null, "no-audio");
+        if (audio.Length > 20 * 1024 * 1024) return (null, "too big");
+        var url = Trim(c.Url);
+        LoadCookies(c);
+        try { return await TryTranscribe(c, url, audio, ct); }
+        catch (HttpRequestException ex) when (ex.Message == "dsh unauthorized")
+        {
+            if (await Authorize(c, ct)) return await TryTranscribe(c, url, audio, ct);
+            return (null, "unauthorized");
+        }
+    }
+
+    private async Task<(string?, string?)> TryTranscribe(DshConfig c, string url, byte[] audio, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{url}/api/phonebox-stt");
+        req.Content = new StringContent(JsonSerializer.Serialize(new { audioBase64 = Convert.ToBase64String(audio) }, WebJson), Encoding.UTF8, "application/json");
+        if (c.SendToken.Length > 0) req.Headers.Add("x-phonebox-token", c.SendToken);
+        using var resp = await _http.SendAsync(req, ct);
+        var body = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
+        {
+            if (resp.StatusCode == HttpStatusCode.Unauthorized) throw new HttpRequestException("dsh unauthorized");
+            return (null, $"HTTP {(int)resp.StatusCode} {Trunc2(body, 160)}");
+        }
+        using var doc = JsonDocument.Parse(body);
+        var text = doc.RootElement.TryGetProperty("text", out var v) ? v.GetString() : null;
+        return (text, null);
+    }
+
     private async Task<string?> TrySend(DshConfig c, string url, string text, CancellationToken ct)
     {
         using var req = new HttpRequestMessage(HttpMethod.Post, $"{url}/api/phonebox-send");
