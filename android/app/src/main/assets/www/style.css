@@ -2054,6 +2054,8 @@ body.controls-top .ap-foot { order: -1; margin-bottom: 4px; }
 .dv-title { font-size: 17px; font-weight: 600; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dv-status { font-size: 12px; }
 .dv-note { font-size: 11px; color: var(--muted, #8a94a3); letter-spacing: .04em; }
+
+/* dsh voice: title on top, the recognized text fills the middle, buttons and hint at the bottom */
 .w.dc.dvv { align-items: stretch; justify-content: flex-start; text-align: left; }
 .dvv .dv-head { flex: none; }
 .dvv .dc-text { flex: 1 1 auto; margin: 8px 0; max-height: none; min-height: 0; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 21px; line-height: 1.35; overflow-y: auto; }
